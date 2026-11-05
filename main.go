@@ -65,7 +65,27 @@ var (
 	loginPath                                                                string
 	pathBase                                                                 string
 	privateRoutePath, publicRoutePath, stripPrefixPrivate, stripPrefixPublic string
+	sameSiteMode                                                             http.SameSite
 )
+
+func initSameSite() {
+	sameSiteStr := os.Getenv("SAME_SITE")
+	if sameSiteStr == "" {
+		sameSiteMode = http.SameSiteLaxMode // default
+	} else {
+		switch strings.ToLower(sameSiteStr) {
+		case "strict":
+			sameSiteMode = http.SameSiteStrictMode
+		case "lax":
+			sameSiteMode = http.SameSiteLaxMode
+		case "none":
+			sameSiteMode = http.SameSiteNoneMode
+		default:
+			sameSiteMode = http.SameSiteLaxMode
+			log.Printf("[WARN] Invalid SAME_SITE value %q, defaulting to lax", sameSiteStr)
+		}
+	}
+}
 
 func ParseJWTToken(token string, claims *Claims) (parsedToken *jwt.Token, err error) {
 	switch signingMethod {
@@ -88,10 +108,27 @@ func ParseJWTToken(token string, claims *Claims) (parsedToken *jwt.Token, err er
 	return
 }
 
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+
+		if os.Getenv("ENABLE_CSP_HEADER") != "" {
+			w.Header().Set(
+				"Content-Security-Policy",
+				"default-src 'self'",
+			)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // Handler for the login page
 func loginPageHandler(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		if err := loginTemplate.Execute(w, map[string]interface{}{"loginPath": loginPath}); err != nil {
 			log.Printf("[ERROR] loginTemplate.Execute: %v", err)
 			http.Error(w, "Internal server error rendering login page", http.StatusInternalServerError)
@@ -108,14 +145,15 @@ func loginPageHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Token is valid, set a session cookie
 		http.SetCookie(w, &http.Cookie{
 			Name:     cookieName,
-			Value:    token, // Use the token as session token for simplicity
+			Value:    token,
 			Expires:  time.Now().Add(cookieLastDuration),
 			HttpOnly: true,
 			Secure:   secureCookie,
 			Path:     privateRoutePath,
+			SameSite: sameSiteMode,
+			MaxAge:   int(cookieLastDuration.Seconds()),
 		})
 
 		// Redirect to the home page or protected resource
@@ -145,7 +183,6 @@ func detectMisplacedToken(next http.Handler) http.Handler {
 func authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if authType == "bypass" {
-			// Log a per-request warning so accidental bypass deployments are visible in logs.
 			log.Printf("[WARN] AUTH_TYPE=bypass: serving %s unauthenticated", r.URL.Path)
 			next.ServeHTTP(w, r)
 			return
@@ -156,6 +193,7 @@ func authenticate(next http.Handler) http.Handler {
 		case "jwt-cookie":
 			cookie, err := r.Cookie(cookieName)
 			if err != nil {
+				log.Printf("[WARN] Auth failed: missing cookie for %s from %s", r.URL.Path, r.RemoteAddr)
 				http.Redirect(w, r, loginPath, http.StatusFound)
 				return
 			}
@@ -170,6 +208,7 @@ func authenticate(next http.Handler) http.Handler {
 				token = cookie.Value
 			}
 			if token == "" {
+				log.Printf("[WARN] Auth failed: no token for %s from %s", r.URL.Path, r.RemoteAddr)
 				http.Redirect(w, r, loginPath, http.StatusFound)
 				return
 			}
@@ -178,29 +217,18 @@ func authenticate(next http.Handler) http.Handler {
 		claims := &Claims{}
 		parsedToken, err := ParseJWTToken(token, claims)
 		if err != nil || !parsedToken.Valid {
+			log.Printf("[WARN] Auth failed: invalid token for %s from %s", r.URL.Path, r.RemoteAddr)
 			http.Redirect(w, r, loginPath, http.StatusFound)
 			return
 		}
 
-		// Token is valid.
-		// Only set the session cookie when there isn't one already — we don't
-		// want to reset the expiry on every request. Note: browsers do not send
-		// Expires back in the Cookie header, so we cannot inspect cookie.Expires
-		// here; relying on the JWT's own expiry (enforced by ParseJWTToken) is
-		// sufficient.
-		if _, cookieErr := r.Cookie(cookieName); cookieErr != nil {
-			http.SetCookie(w, &http.Cookie{
-				Name:     cookieName,
-				Value:    token,
-				Expires:  time.Now().Add(cookieLastDuration),
-				HttpOnly: true,
-				Secure:   secureCookie,
-				Path:     privateRoutePath,
-			})
-		}
-
+		// Token is valid...
 		next.ServeHTTP(w, r)
 	})
+}
+
+func init() {
+	initSameSite()
 }
 
 func main() {
@@ -423,6 +451,7 @@ func main() {
 
 	// Routes
 	mux.Handle(privateRoutePath, http.StripPrefix(stripPrefixPrivate, authenticate(http.FileServer(http.Dir(webRoot)))))
+
 	mux.Handle(loginPath, http.HandlerFunc(loginPageHandler))
 	if publicRoot != "" {
 		mux.Handle(publicRoutePath, http.StripPrefix(stripPrefixPublic, http.FileServer(http.Dir(publicRoot))))
@@ -430,6 +459,7 @@ func main() {
 
 	// Wrap the entire mux so misplaced token detection runs for all routes.
 	handler := detectMisplacedToken(mux)
+	handler = securityHeaders(handler)
 
 	fmt.Printf("Server is running on port %s\n", listenPort)
 	log.Fatal(http.ListenAndServe(":"+listenPort, handler))
