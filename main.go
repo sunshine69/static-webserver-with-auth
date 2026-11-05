@@ -41,6 +41,21 @@ var loginTemplate = template.Must(template.New("login").Parse(`
 </html>
 `))
 
+// blockedPathKind is the matching strategy for a blocked-path pattern.
+type blockedPathKind string
+
+const (
+	blockedExt      blockedPathKind = "ext"
+	blockedBasename blockedPathKind = "basename"
+	blockedDir      blockedPathKind = "dir"
+)
+
+// blockedPathPattern is a single resolved pattern to apply to a request path.
+type blockedPathPattern struct {
+	kind  blockedPathKind
+	value string
+}
+
 func printVersionBuildInfo() {
 	fmt.Printf("Version: %s\nBuild time: %s\n", version, buildTime)
 }
@@ -66,6 +81,8 @@ var (
 	pathBase                                                                 string
 	privateRoutePath, publicRoutePath, stripPrefixPrivate, stripPrefixPublic string
 	sameSiteMode                                                             http.SameSite
+	blockedPaths        []blockedPathPattern // resolved pattern list applied to the private route
+	blockedPathsEnabled bool           // if true, apply blockedPaths to the private route
 )
 
 func initSameSite() {
@@ -87,6 +104,97 @@ func initSameSite() {
 	}
 }
 
+// applyBlockedPathPatterns parses BLOCKED_PATHS and populates the global
+// blockedPaths slice. If disabled the slice stays nil (filter is a no-op).
+func applyBlockedPathPatterns() {
+	blockedPaths = nil
+	if !blockedPathsEnabled {
+		return
+	}
+	minimum := []blockedPathPattern{
+		{blockedExt, ".git"},
+		{blockedExt, ".pem"},
+		{blockedExt, ".key"},
+		{blockedExt, ".p12"},
+		{blockedExt, ".pfx"},
+		{blockedExt, ".keystore"},
+		{blockedExt, ".keystore.jks"},
+		{blockedBasename, ".env"},
+		{blockedBasename, ".aws-credentials"},
+		{blockedBasename, "id_rsa"},
+		{blockedBasename, "id_dsa"},
+		{blockedBasename, "id_ecdsa"},
+		{blockedBasename, "id_ed25519"},
+	}
+	blockedPaths = append(blockedPaths, minimum...)
+	custom := os.Getenv("BLOCKED_PATHS")
+	if custom == "" {
+		return
+	}
+	for _, entry := range strings.Split(custom, "\n") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		parts := strings.SplitN(entry, ":", 2)
+		if len(parts) != 2 {
+			log.Printf("[WARN] ignored malformed pattern %q", entry)
+			continue
+		}
+		kind := blockedPathKind(strings.TrimSpace(parts[0]))
+		value := strings.TrimSpace(parts[1])
+		if value == "" {
+			log.Printf("[WARN] ignored %q with empty value", entry)
+			continue
+		}
+		if kind == blockedExt && !strings.HasPrefix(value, ".") {
+			value = "." + value
+		}
+		blockedPaths = append(blockedPaths, blockedPathPattern{kind: kind, value: value})
+	}
+}
+
+// blockedPathsFilter blocks sensitive files before they are served by the
+// private file server. The public route is never filtered. Matching is case-insensitive.
+func blockedPathsFilter(patterns []blockedPathPattern, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(patterns) == 0 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		lower := strings.ToLower(r.URL.Path)
+		components := strings.Split(lower, "/")
+		for _, pat := range patterns {
+			switch pat.kind {
+			case blockedExt:
+				if strings.HasSuffix(lower, pat.value) {
+					http.Error(w, "Forbidden", http.StatusForbidden)
+					return
+				}
+			case blockedBasename:
+				for i := len(components) - 1; i >= 0; i-- {
+					if components[i] == "" {
+						continue
+					}
+					if components[i] == pat.value {
+						http.Error(w, "Forbidden", http.StatusForbidden)
+						return
+					}
+					break
+				}
+			case blockedDir:
+				target := strings.TrimRight(pat.value, "/")
+				if strings.HasPrefix(lower, target+"/") {
+					http.Error(w, "Forbidden", http.StatusForbidden)
+					return
+				}
+			default:
+				log.Printf("[WARN] unknown kind %q", pat.kind)
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
 func ParseJWTToken(token string, claims *Claims) (parsedToken *jwt.Token, err error) {
 	switch signingMethod {
 	case "HS256":
@@ -397,6 +505,7 @@ func main() {
 	// Path Base when dealing with LB without the re-write feature like Tanzu AVI (yuk)
 	pathBase = os.Getenv("PATH_BASE")
 
+	blockedPathsEnabled = os.Getenv("BLOCKED_PATHS_ENABLED") != "false"
 	webRoot = os.Getenv("WEB_ROOT")
 	if webRoot == "" {
 		webRoot = *staticDir
@@ -447,10 +556,16 @@ func main() {
 	fmt.Fprintf(os.Stderr, " PATH_BASE: '%s' WEB_ROOT: '%s' PUBLIC_ROOT: '%s' LOGIN_PATH: '%s'\n", pathBase, webRoot, publicRoot, loginPath)
 	fmt.Fprintf(os.Stderr, "[INFO] URL Path - privateRoutePath: '%s' publicRoutePath: '%s' LOGIN_PATH: '%s'\n", privateRoutePath, publicRoutePath, loginPath)
 
+	if blockedPathsEnabled {
+		applyBlockedPathPatterns()
+		fmt.Fprintf(os.Stderr, "[INFO] Blocked paths filter: ENABLED (%d patterns)\n", len(blockedPaths))
+	} else {
+		fmt.Fprintln(os.Stderr, "[INFO] Blocked paths filter: DISABLED (BLOCKED_PATHS_ENABLED=false)")
+	}
 	mux := http.NewServeMux()
 
 	// Routes
-	mux.Handle(privateRoutePath, http.StripPrefix(stripPrefixPrivate, authenticate(http.FileServer(http.Dir(webRoot)))))
+	mux.Handle(privateRoutePath, http.StripPrefix(stripPrefixPrivate, authenticate(blockedPathsFilter(blockedPaths, http.FileServer(http.Dir(webRoot))))))
 
 	mux.Handle(loginPath, http.HandlerFunc(loginPageHandler))
 	if publicRoot != "" {
