@@ -1,3 +1,4 @@
+.aig*
 static-webserver-with-jwt
 *.gz
 

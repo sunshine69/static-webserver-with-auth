@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"flag"
@@ -358,6 +359,8 @@ func main() {
 	port := flag.String("port", "8080", "Port to listen on")
 	flag.StringVar(&signingMethod, "jwt-sign", "HS256", "JWT Signing method. Value can be HS256 (HMAC using SHA256) or RS256 (RSA using SHA256)")
 	rsaPubKeyPath := flag.String("rsa-public-key", "", "File path - RSA public key used when signing method is RS256")
+	tlsCertPath := flag.String("tlscert", "", "File path - TLS certificate (PEM). Together with -tlskey the server listens on HTTPS instead of HTTP")
+	tlsKeyPath := flag.String("tlskey", "", "File path - TLS private key (PEM). Together with -tlscert the server listens on HTTPS instead of HTTP")
 
 	flag.Usage = func() {
 		flag.PrintDefaults()
@@ -394,6 +397,11 @@ func main() {
 
 		- PORT - http port to listen. Default 8080.
 
+		- TLS_CERT / option '-tlscert' - PEM TLS certificate file.
+		- TLS_KEY  / option '-tlskey'  - PEM TLS private key file.
+		  When BOTH are set the server listens on HTTPS (with Go's default tls.Config), otherwise plain HTTP.
+		  If only one of them is set the program exits with an error.
+
 		- AUTH_TYPE - default is jwt-cookie. Can be:
 		  - 'jwt-cookie' - store and get the jwt token from session cookie
 		  - 'jwt-query-param' - Get the jwt from query parameter. In this case need to provide a env var. Also there is no login helper for this case.
@@ -413,6 +421,12 @@ func main() {
 	}
 	if rsapubkey := os.Getenv("RSA_PUBLIC_KEY"); rsapubkey != "" {
 		*rsaPubKeyPath = rsapubkey
+	}
+	if tlsCert := os.Getenv("TLS_CERT"); tlsCert != "" {
+		*tlsCertPath = tlsCert
+	}
+	if tlsKey := os.Getenv("TLS_KEY"); tlsKey != "" {
+		*tlsKeyPath = tlsKey
 	}
 	switch signingMethod {
 	case "HS256":
@@ -483,6 +497,11 @@ func main() {
 	listenPort := os.Getenv("PORT")
 	if listenPort == "" {
 		listenPort = *port
+	}
+
+	tlsEnabled := *tlsCertPath != "" || *tlsKeyPath != ""
+	if tlsEnabled && (*tlsCertPath == "" || *tlsKeyPath == "") {
+		log.Fatalf("[ERROR] HTTPS requires both -tlscert and -tlskey (tlscert=%q tlskey=%q)", *tlsCertPath, *tlsKeyPath)
 	}
 
 	authType = os.Getenv("AUTH_TYPE")
@@ -576,6 +595,17 @@ func main() {
 	handler := detectMisplacedToken(mux)
 	handler = securityHeaders(handler)
 
-	fmt.Printf("Server is running on port %s\n", listenPort)
-	log.Fatal(http.ListenAndServe(":"+listenPort, handler))
+	srv := &http.Server{
+		Addr:    ":" + listenPort,
+		Handler: handler,
+	}
+
+	if tlsEnabled {
+		srv.TLSConfig = &tls.Config{}
+		fmt.Printf("Server is running on port %s (HTTPS)\n", listenPort)
+		log.Fatal(srv.ListenAndServeTLS(*tlsCertPath, *tlsKeyPath))
+	}
+
+	fmt.Printf("Server is running on port %s (HTTP)\n", listenPort)
+	log.Fatal(srv.ListenAndServe())
 }
